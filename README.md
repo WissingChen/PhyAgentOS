@@ -1,10 +1,9 @@
 <div align="center">
   <img src="docs/imgs/logo_en.png" alt="PhyAgentOS" width="460">
-  <h3>Recursive Self-Improvement Infrastructure for Physical Agents</h3>
+  <h3>Forge Core and Skill Runtime for Physical Agents</h3>
   <p>
     <a href="https://arxiv.org/abs/2607.16636">Technical Report</a> ·
     <a href="https://phy-agent-os.net/">Website</a> ·
-    <a href="https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin">DSH plugin</a> ·
     <a href="docs/README.md">Documentation</a> ·
     <a href="https://discord.gg/YJztZ4wUM">Discord</a>
   </p>
@@ -17,14 +16,10 @@
   <p><a href="README.md">English</a> · <a href="README_zh.md">简体中文</a></p>
   <p>
     <a href="#what">What</a> ·
-    <a href="#why">Why</a> ·
-    <a href="#release">v1.2.0</a> ·
     <a href="#quick-start">Install</a> ·
-    <a href="docs/quickstart-mujoco.md">Quickstart</a> ·
     <a href="#quickstart-examples">Examples</a> ·
     <a href="#documentation">Documentation</a>
   </p>
-  <p><a href="#release"><b>v1.2.0 · DeepSeek Harness integration, benchmark policies and runtime recovery</b></a></p>
 </div>
 
 ---
@@ -32,134 +27,121 @@
 <a id="what"></a>
 ## What is PhyAgentOS?
 
-**PhyAgentOS is a Recursive Self-Improvement (RSI) framework for embodied agents.** It connects cognitive planning, Physical Execution, and task verification in a runtime-wide feedback loop, improving Skills and Lessons from verified experience for future tasks.
+**PhyAgentOS is Forge infrastructure for embodied agents.** It manages versioned Forge Skills,
+locked Node artifacts, Dora runtime profiles, and the Gateway Tool API. Cognitive planning and
+model access live in a separate agent host, such as the Pi plugin, which calls Forge tools over
+the Tool API.
 
-![PhyAgentOS architecture: cognitive planning, physical execution, and the recursive self-improvement loop](docs/imgs/runtime-control-modes.png)
+This repository ships the `paos` CLI for Skill and Node lifecycle management, the Python Forge
+Tool API client, and the Skill Runtime. It does not embed an agent loop, model providers, chat
+channels, or a message gateway.
 
-<a id="why"></a>
-## Why PhyAgentOS?
-
-| Capability | What it enables |
+| Capability | What it provides |
 | --- | --- |
-| **One framework, multiple control modes** | Combine general-model reasoning, action models, or hybrid control through the capabilities exposed by an installed Skill. |
-| **Verified task outcomes** | Evaluate goals against observations and execution facts, with bounded replanning when recovery is needed. |
-| **Experience that improves future tasks** | Accumulate reusable workflows and scoped Lessons from verified experience, with guarded promotion and revision history. |
-| **Reusable physical capabilities** | Package environment-specific tools and runtimes as versioned Skills, keeping cognitive planning separate from robot integration. |
-
-<a id="release"></a>
-## What's new in v1.2.0
-
-- **Run Forge Skills from DeepSeek Harness.** Search the Registry, install a Skill, select a profile, start the runtime and call its Gateway tools from a DSH conversation. [DSH plugin repository](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin) · [npm package 0.2.0](https://www.npmjs.com/package/@x-era/dsh-forge/v/0.2.0)
-- **Choose a benchmark and policy.** The public Registry offers five policy profiles for RoboTwin 2.0, eleven for LIBERO and two for CALVIN. The RoboDojo π0.5 developer package runs bottle-disposal episodes and can stop at episode boundaries or run consecutive episodes in one policy process. [Benchmark Skills and profiles](docs/benchmarks.md#benchmark-skills)
-- **Resume long-running work.** Conversation archives save progress in chunks. Run `paos skill reconcile <skill>` to query a retained Action or Session and update its runtime bindings. The Piper walkthrough shows how to move the arm, record an MP4 and edit the recorder Node. [Session recovery](docs/FAQ.md#session-memory) · [Piper walkthrough](example/beginner-simulation/README.md)
-
-Start DSH Web with Node.js 24.9 or later and the plugin’s supported host version.
-
-```bash
-npm install --global @deepseek-ai/dsh@0.2.2-rc.1
-dsh plugin --profile web add @x-era/dsh-forge
-dsh web
-```
-
-[Changelog](CHANGELOG.md) · [Changes since v1.1.1](https://github.com/PhyAgentOS/PhyAgentOS-core/compare/v1.1.1...v1.2.0)
+| **Verified Skill installation** | Bundles are installed from a Resource Registry, static index, or local archive after SHA-256, size, manifest, and Node-lock verification. |
+| **Managed Runtime** | One explicitly started Skill profile owns the Dora dataflow and the Gateway URL used by the agent host. |
+| **Locked Nodes** | Independently versioned Node archives install and verify against the exact digest in the Skill lock. |
+| **Forge Tool API client** | Discovery, context, Query, Action, and Session calls share one HTTP contract and explicit invocation identities. |
 
 <a id="quick-start"></a>
 ## Install and configure
 
-Start with a model-backed CLI conversation, then follow the dedicated [MuJoCo Quickstart](docs/quickstart-mujoco.md). **Prerequisites:** Python 3.11 or 3.12, Git, and an API key for your model provider.
-
-### 1. Install and initialize
+**Prerequisites:** Python 3.11 or 3.12, Git, and Dora CLI v0.4.1 (`dora-message` v0.7.0) when you
+start a managed Skill profile.
 
 ```bash
-git clone --branch v1.2.0 https://github.com/PhyAgentOS/PhyAgentOS-core.git
+git clone https://github.com/PhyAgentOS/PhyAgentOS-core.git
 cd PhyAgentOS-core
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-paos onboard
 ```
-
-For a PyPI installation, run `python -m pip install "PhyAgentOS-ai==1.2.0"` in a virtual environment, then `paos onboard`.
 
 On Windows PowerShell, replace the activation command with `.venv\Scripts\Activate.ps1`.
 
-### 2. Connect a model
-
-Configure credentials with hidden input, then select the default:
-
-```bash
-paos provider configure openrouter
-paos provider use openrouter --model anthropic/claude-sonnet-4
-```
-
-See the [provider CLI guide](docs/en/02-user-manual.md#2-configure-the-model-and-forge) for
-Docker/secret input, process overrides and session commands (`/provider`, `/model`, `/effort`, `/status`).
-Session switches apply from the next turn in the current conversation.
-
-See the [FAQ](docs/FAQ.md) for full configuration examples, Registry downloads and troubleshooting.
-
-### 3. Run your first request
+The default configuration is `~/.PhyAgentOS/config.json`, which currently contains only
+`resourceRegistry.url`. Point it at a Registry that serves your Skills, or set
+`PAOS_RESOURCE_REGISTRY_URL` for one shell:
 
 ```bash
-paos status
-paos agent -m "Hello! Introduce yourself."
-paos agent
+export PAOS_RESOURCE_REGISTRY_URL=https://paos-resource-platform.dev.x-era.com
 ```
 
-You should receive a model response; `paos agent` opens an interactive conversation. This checks the core Agent and provider connection. Physical execution additionally needs a running Skill Runtime.
+```json
+{
+  "resourceRegistry": {
+    "url": "https://paos-resource-platform.dev.x-era.com"
+  }
+}
+```
 
-Need another provider or deployment option? See the [user manual](docs/en/02-user-manual.md) · [Docker](docs/user_manual/DOCKER.md).
+<a id="skill-usage"></a>
+## Manage Skills
 
-<a id="robot-skills"></a>
-New to embodied agents? Follow the [beginner simulation walkthrough](example/beginner-simulation/README.md) for conversational CLI use, an MP4 recording Node and an editable-node exercise ([Linux functional report](example/beginner-simulation/VALIDATION.md)).
+```bash
+paos skill search <skill-name>
+paos skill install <skill-name>
+paos skill inspect <skill-name>
+paos skill list
 
-<a id="simulation-quickstart"></a>
+paos skill start <skill-name> --profile <profile>
+paos skill status <skill-name>
+paos skill logs <skill-name>
+paos skill stop <skill-name>
+```
+
+Install from a local bundle or static index when needed:
+
+```bash
+paos skill install /path/to/<skill-name>-<version>.tar.gz --local
+paos skill install <skill-name> --index /path/to/index.json
+```
+
+Install and verify a Node archive that is locked by an installed Skill:
+
+```bash
+paos forge-node install <skill-name> <node-id>
+paos forge-node install <skill-name> <node-id> --archive /path/to/<node>.tar.gz
+paos forge-node verify <skill-name> <node-id>
+```
+
+`paos skill start` checks the Dora CLI, starts local Dora services when needed, launches the named
+profile, and waits for Gateway `/tools` and every required Tool context. The active Skill manifest
+is the only source of the Gateway URL. Use `paos skill status` and `paos skill logs` to inspect a
+Runtime after a restart; stop it with `paos skill stop`.
+
+Concrete Forge Skills, Nodes, models, and simulation assets are distributed separately. This
+repository does not bundle them.
+
 <a id="quickstart-examples"></a>
-## More examples
+## Examples
 
 | Platform | Coverage | Guide |
 | --- | --- | --- |
 | Piper MuJoCo simulation | Dora and Skill setup, joint/Cartesian control, and shutdown recovery | [MuJoCo Quickstart](docs/quickstart-mujoco.md) |
 | Piper robot arm | Skill installation, CAN setup, hardware startup, and tool readiness | [Piper quickstart (Chinese)](example/quickstart/piper-quickstart.md) |
-| LIBERO-10 simulation benchmark | Skill/Node installation, π0.5 weights, model API setup, and a 50-episode run (π0.5-only or GPT-6 supervised) | [LIBERO quickstart (Chinese)](example/quickstart/libero-quickstart.md) |
+| LIBERO-10 simulation benchmark | Skill/Node installation, π0.5 weights, model API setup, and a 50-episode run | [LIBERO quickstart (Chinese)](example/quickstart/libero-quickstart.md) |
+| Begin from a simulation | Install an upstream Skill, build a derived profile, and run a recorder Node | [Beginner simulation](example/beginner-simulation/README.md) |
 
 <a id="documentation"></a>
 ## Documentation
 
 | I want to… | Start here |
 | --- | --- |
-| Resolve downloads, configuration, or session recovery questions | [FAQ](docs/FAQ.md) |
-| Install, configure, and run PhyAgentOS | [User manual](docs/en/02-user-manual.md) |
+| Resolve downloads, configuration, or runtime recovery questions | [FAQ](docs/FAQ.md) |
+| Install and run the `paos` CLI | [User manual](docs/en/02-user-manual.md) |
 | Build a Skill or connect an environment | [TrackB development guide](docs/user_development_guide/track_b/README.md) |
-| Understand the Physical Execution API | [Physical Execution Tool API](docs/forge/README.md) |
+| Understand the Physical Execution API | [Forge Tool API](docs/forge/README.md) |
 | Extend robot-control-sim to another arm | [Piper X development demo](docs/user_development_guide/PIPER_X_DEMO.md) |
 | Develop and test Core | [Core developer manual](docs/en/03-developer-manual.md) |
 | Inspect benchmark results and evaluation context | [Benchmark documentation](docs/benchmarks.md) |
 | Browse all documentation | [Documentation index](docs/README.md) |
 
-<a id="news"></a>
-## News
-
-**2026-11-22 · v1.2.0 released.** Run Forge Skills from DeepSeek Harness, choose policies across benchmark suites and recover session and runtime state. [Release notes and packages](https://github.com/PhyAgentOS/PhyAgentOS-core/releases/tag/v1.2.0)
-
-**2026-10-23 · v1.1.1 released:** Opper gateway support, local Skill development and Action rejection fixes, plus bilingual Track B and Piper X guides. [Release notes and packages](https://github.com/PhyAgentOS/PhyAgentOS-core/releases/tag/v1.1.1).
-
-**2026-10-10 · GOSIM Shenzhen 2026:** PhyAgentOS has been selected for Spotlight and will present in the Open Source Robotics track. [Read the announcement and event details](docs/news/gosim-shenzhen-2026.md).
-
-| Version | Date | Update |
-| --- | --- | --- |
-| **v1.2.0** | 2026-11-22 | DeepSeek Harness plugin entry point, benchmark policy profiles, checkpointed conversation archives and Skill runtime recovery. |
-| **v1.1.1** | 2026-10-23 | Opper gateway, local Skill development and Action rejection fixes, bilingual Track B and Piper X guides, and a MuJoCo Quickstart. |
-| **v1.1.0** | 2026-10-09 | Centralized provider management, direct OpenAI Responses and new gateways, Skill Runtime packaging and startup improvements, and an opt-in governed interaction foundation. |
-| **v1.0.0** | 2026-08-30 | Initial stable release of PhyAgentOS. |
-| **v0.2.3** | 2026-08-27 | Physical Execution Skills can be installed and managed independently, activated into immutable AgentTask bindings, and used through governed Query, Action, and Session Tool API lifecycles with recovery and version-scoped experience. |
-| **v0.2.2** | 2026-08-21 | Unified Physical Execution execution on the Query/Action Tool API and added AgentTask aggregation, a verifiable Skill Runtime, Resource Registry integration, and the move-arm-by-ee Skill while retaining Agent verification and evolution. |
-
-See the [full changelog](CHANGELOG.md).
-
 ## Contributing & community
 
-Contribute TrackB Nodes, package Skills, or connect a robot or simulator. The guide covers local development, source review and maintainer-led resource registration. [Contribution guide](CONTRIBUTING.md)
+Contribute TrackB Nodes, package Skills, or connect a robot or simulator. The guide covers local
+development, source review, and maintainer-led resource registration.
+[Contribution guide](CONTRIBUTING.md)
 
 <details>
 <summary>Development checks</summary>

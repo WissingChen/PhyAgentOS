@@ -4,7 +4,7 @@
 
 > 适用于 PhyAgentOS 1.2.0。
 
-本文是公开 Tool API 路由、身份和 invocation/task 语义的统一契约。节点消息与 dataflow 参见 [TrackB 协议](../user_development_guide/track_b/PROTOCOLS_zh.md)；可选交互另有[受限扩展契约](../interaction/README_zh.md)。
+This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS_zh.md). Task aggregation, evidence, and semantic verification belong to the agent host; this core provides the Tool API client and Skill Runtime.
 
 ## 1. 执行边界
 
@@ -86,7 +86,7 @@ PAOS 将 Session ownership 记为 `task`、`shared` 或 `runtime`。Task 只能�
 Session；shared Session 可跨 task finalize 存续；runtime-owned Session 由 Agent 外部管理。
 非终态 task-owned Session 阻止 finalize，Runtime stop 也会计入全部活动 Session。
 
-## 6. Agent tools
+## 6. 宿主 tools
 
 | Tool | 契约 |
 |:-----|:-----|
@@ -105,7 +105,7 @@ Session；shared Session 可跨 task finalize 存续；runtime-owned Session 由
 | `forge_task_cancel` | 取消非终态 Action，并停止 task-owned Session。 |
 
 无 Runtime 时仍提供诊断 context tool；受治理 tools 要求恰好一个健康活动 Skill Runtime。
-现有通用 Agent tools 与动态 MCP tools 独立保持注册。
+宿主侧的通用 tool 不属于本契约。
 
 ## 7. Binding、Identity 与关联
 
@@ -126,7 +126,7 @@ ToolSpec hash 与 Node artifact ID。每次执行都复核 allowlist、semantics
 
 关联必须显式保存；这些 ID 不是别名，也不能相互派生。
 
-## 8. AgentTask 模型
+## 8. 宿主任务模型
 
 全局最多一个非终态 AgentTask；诊断 Query 不占槽位。创建与更新使用 SQLite WAL 和 immediate
 transaction。Task 包含只追加 PlanRevision；每个 revision 包含 Tool records、semantic verdict

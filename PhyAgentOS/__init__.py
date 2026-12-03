@@ -1,5 +1,5 @@
 """
-PhyAgentOS - A lightweight AI agent framework
+PhyAgentOS - Forge and Skill runtime
 """
 
 __version__ = "1.2.0"

@@ -16,7 +16,7 @@ only in the publish job. Never commit a token or paste it into a workflow input.
 
 ## Publish a new version
 
-1. Update the package/runtime/bridge versions, README badges, release highlights,
+1. Update the package/runtime versions, README badges, release highlights, News,
    News, changelog and versioned installation examples. Review and merge the
    release changes from `dev` into `main`.
 2. Create an **annotated** `vMAJOR.MINOR.PATCH` tag on the intended release commit,

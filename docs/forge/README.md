@@ -4,7 +4,7 @@
 
 > Applies to PhyAgentOS 1.2.0.
 
-This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS.md); optional interaction has its own [restricted extension contract](../interaction/README.md).
+This is the canonical reference for public Tool API routes, identities and invocation/task semantics. Node-side messages and dataflow belong to [TrackB protocols](../user_development_guide/track_b/PROTOCOLS.md). Task aggregation, evidence, and semantic verification belong to the agent host; this core provides the Tool API client and Skill Runtime.
 
 ## 1. Execution boundary
 
@@ -89,7 +89,7 @@ Session, shared Sessions remain live across task finalization, and runtime-owned
 managed outside the Agent. Non-terminal task-owned Sessions block finalization and Runtime stop
 also accounts for all active Sessions.
 
-## 6. Agent tools
+## 6. Host tools
 
 | Tool | Contract |
 |:-----|:---------|
@@ -108,8 +108,7 @@ also accounts for all active Sessions.
 | `forge_task_cancel` | Cancel non-terminal Actions and stop task-owned Sessions. |
 
 The diagnostic context tool remains available without a Runtime. Governed tools require exactly
-one healthy active Skill Runtime. Existing general Agent tools and dynamic MCP tools remain
-registered independently.
+one healthy active Skill Runtime. Host-side general tools remain outside this contract.
 
 ## 7. Binding, identity, and correlation
 
@@ -130,7 +129,7 @@ task execution rechecks membership, semantics, readiness, ToolSpec hash, and Run
 
 Correlation is explicit. IDs are not aliases and are not derived from one another.
 
-## 8. AgentTask model
+## 8. Host task model
 
 Only one AgentTask may be non-terminal globally; diagnostic Query does not occupy the slot. Creation and
 updates use SQLite WAL and immediate transactions. A task contains an append-only list of
