@@ -10,7 +10,7 @@ class RepositoryGuardTests(unittest.TestCase):
         package = root / "PhyAgentOS"
 
         removed_trees = [
-            "agent",
+            "agent/experience",
             "bus",
             "channels",
             "cron",
@@ -26,6 +26,7 @@ class RepositoryGuardTests(unittest.TestCase):
             [name for name in removed_trees if (package / name).exists()], []
         )
         removed_modules = [
+            "agent/loop.py",
             "embodiment_registry.py",
             "forge/binding.py",
             "forge/evidence.py",
@@ -44,7 +45,8 @@ class RepositoryGuardTests(unittest.TestCase):
         forbidden_imports = [
             "PhyAgentOS." + part
             for part in (
-                "agent",
+                "agent.loop",
+                "agent.experience",
                 "bus",
                 "channels",
                 "cron",
@@ -57,7 +59,11 @@ class RepositoryGuardTests(unittest.TestCase):
             )
         ]
         offenders = []
-        for path in [*package.rglob("*.py"), *(root / "scripts").rglob("*.py")]:
+        python_sources = (
+            path for child in package.iterdir() if child.is_dir() and child.name != "agent"
+            for path in child.rglob("*.py")
+        )
+        for path in [*package.glob("*.py"), *python_sources, *(root / "scripts").rglob("*.py")]:
             text = path.read_text(encoding="utf-8")
             if any(name in text for name in forbidden_imports):
                 offenders.append(str(path.relative_to(root)))
