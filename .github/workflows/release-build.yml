@@ -53,15 +53,23 @@ jobs:
           python-version: ${{ matrix.python-version }}
           enable-cache: false
 
-      - name: Install project
+      - name: Set up Node for Agent tests
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Build Agent and install project
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
+          bash scripts/build_agent_core.sh
           uv venv --python "$PYTHON_VERSION" .venv
           uv pip install --python .venv/bin/python -e ".[dev]"
 
       - name: Test and lint
         run: |
+          npm --prefix PhyAgentOS test
           .venv/bin/python -m pytest
           .venv/bin/ruff check PhyAgentOS tests
           .venv/bin/python -m compileall -q PhyAgentOS tests
@@ -108,8 +116,15 @@ jobs:
           PACKAGE_VERSION="$(.venv/bin/python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           test "$TAG_VERSION" = "$PACKAGE_VERSION"
 
-      - name: Build and validate distributions
+      - name: Set up Node for the Agent worker
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Build and validate Agent distributions
         run: |
+          bash scripts/build_agent_core.sh
           .venv/bin/python -m build
           .venv/bin/python -m twine check dist/*
 
@@ -119,6 +134,7 @@ jobs:
           uv pip install --python .smoke/bin/python dist/*.whl
           .smoke/bin/paos --version
           .smoke/bin/paos --help
+          .smoke/bin/paos agent --provider fake --fake-response 'worker ready' -m 'check worker'
 
       - name: Generate checksums
         run: |

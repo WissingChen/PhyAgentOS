@@ -97,7 +97,7 @@ Runtime 状态与生命周期日志保存在 PAOS 数据目录下。
 
 | 区域 | 路径 |
 |:-----|:-----|
-| CLI（`paos skill`、`paos forge-node`） | `PhyAgentOS/cli/commands.py` |
+| CLI（`paos skill`、`paos forge-node`） | `PhyAgentOS/cli/commands/` |
 | Forge Tool API client | `PhyAgentOS/forge/tool_client.py` |
 | Skill Runtime | `PhyAgentOS/skill_runtime/` |
 | 配置 | `PhyAgentOS/config/` |

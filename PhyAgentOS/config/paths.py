@@ -46,3 +46,8 @@ def get_skill_runtime_state_dir() -> Path:
 def get_skill_runtime_logs_dir() -> Path:
     """Return the directory containing Skill runtime lifecycle logs."""
     return ensure_dir(get_logs_dir() / "skills")
+
+
+def get_agent_conversation_dir() -> Path:
+    """Return the directory containing PAOS agent conversation history."""
+    return ensure_dir(get_data_subdir("agent") / "conversations")

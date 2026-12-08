@@ -27,7 +27,7 @@ and lifecycle semantics.
 
 | Module | Responsibility |
 |:-------|:---------------|
-| `cli/commands.py` | `paos skill` and `paos forge-node` lifecycle commands |
+| `cli/commands/` | `paos agent`, `paos skill`, and `paos forge-node` command implementations |
 | `forge/tool_client.py` | Strict asynchronous HTTP client and response validation |
 | `config/` | Configuration schema, loading, and instance data paths |
 | `skill_runtime/manifest.py` | Manifest-v2 validation |

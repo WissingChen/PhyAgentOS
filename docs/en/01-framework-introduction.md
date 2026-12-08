@@ -106,7 +106,7 @@ Runtime state and lifecycle logs stay under the PAOS data directory.
 
 | Area | Path |
 |:-----|:-----|
-| CLI (`paos skill`, `paos forge-node`) | `PhyAgentOS/cli/commands.py` |
+| CLI (`paos skill`, `paos forge-node`) | `PhyAgentOS/cli/commands/` |
 | Forge Tool API client | `PhyAgentOS/forge/tool_client.py` |
 | Skill Runtime | `PhyAgentOS/skill_runtime/` |
 | Configuration | `PhyAgentOS/config/` |

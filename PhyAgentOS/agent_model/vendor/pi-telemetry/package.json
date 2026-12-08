@@ -1,0 +1,7 @@
+{
+	"name": "@earendil-works/pi-telemetry",
+	"version": "1.6.0",
+	"private": true,
+	"license": "MIT",
+	"type": "module"
+}

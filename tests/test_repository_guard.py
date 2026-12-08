@@ -11,6 +11,11 @@ class RepositoryGuardTests(unittest.TestCase):
 
         removed_trees = [
             "agent/experience",
+            "agent/agent_core",
+            "agent/apps",
+            "agent/packages",
+            "agent/package.json",
+            "agent/node_modules",
             "bus",
             "channels",
             "cron",
@@ -59,8 +64,9 @@ class RepositoryGuardTests(unittest.TestCase):
             )
         ]
         offenders = []
+        non_python = {"agent", "agent_core", "agent_model", "node_modules"}
         python_sources = (
-            path for child in package.iterdir() if child.is_dir() and child.name != "agent"
+            path for child in package.iterdir() if child.is_dir() and child.name not in non_python
             for path in child.rglob("*.py")
         )
         for path in [*package.glob("*.py"), *python_sources, *(root / "scripts").rglob("*.py")]:

@@ -24,5 +24,17 @@ class ForgeConfigContractTests(unittest.TestCase):
             )
 
 
+class AgentConfigContractTests(unittest.TestCase):
+    def test_agent_host_rejects_forge_urls(self) -> None:
+        for key in ("gatewayUrl", "gateway_url", "forgeUrl", "forge_url"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValidationError, "Forge Gateway URLs"):
+                    Config.model_validate({"agentHost": {key: "http://gateway.test"}})
+
+    def test_top_level_forge_url_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "active installed Skill"):
+            Config.model_validate({"forge": {"url": "http://gateway.test"}})
+
+
 if __name__ == "__main__":
     unittest.main()

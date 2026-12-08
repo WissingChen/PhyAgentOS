@@ -52,12 +52,15 @@ git clone https://github.com/PhyAgentOS/PhyAgentOS-core.git
 cd PhyAgentOS-core
 python -m venv .venv
 source .venv/bin/activate
+bash scripts/build_agent_core.sh  # 从源码构建需要 Node.js 24 和 npm
 python -m pip install -e .
 ```
 
 Windows PowerShell 请将激活命令替换为 `.venv\Scripts\Activate.ps1`。
 
-默认配置为 `~/.PhyAgentOS/config.json`，当前只有 `resourceRegistry.url` 一个字段。将其指向
+wheel 包内已包含 Agent worker，`paos agent` 通过 Node.js 运行它。源码构建见 [Core 构建说明](PhyAgentOS/agent_core/README.md)。
+
+在 `~/.PhyAgentOS/config.json` 中，将 `resourceRegistry.url` 指向
 提供目标 Skill 的 Registry，或在当前 shell 设置 `PAOS_RESOURCE_REGISTRY_URL`：
 
 ```bash

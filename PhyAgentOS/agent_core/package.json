@@ -1,0 +1,26 @@
+{
+	"name": "@paos/agent-core",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "PAOS Host adapter around the vendored pi Agent loop.",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"main": "./dist/src/index.js",
+	"types": "./dist/src/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/src/index.d.ts",
+			"import": "./dist/src/index.js"
+		}
+	},
+	"dependencies": {
+		"@paos/agent-model": "0.1.0"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"bundle": "node scripts/build-bundle.mjs",
+		"test": "node --test dist/test/*.test.js"
+	}
+}

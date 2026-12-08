@@ -30,10 +30,63 @@ class ResourceRegistryConfig(Base):
         return normalized
 
 
+class AgentModelConfig(Base):
+    """Model selected by the PAOS agent host and resolved by the Node Core."""
+
+    provider: str = "openai-compatible"
+    model: str = "deepseek-chat"
+    base_url: str = "https://api.deepseek.com/v1"
+    api_key_env: str | None = "DEEPSEEK_API_KEY"
+    temperature: float | None = None
+    max_tokens: int | None = None
+
+    @field_validator("provider", "model", "base_url")
+    @classmethod
+    def validate_non_empty(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("agent model fields must be non-empty")
+        return normalized
+
+
+class AgentConfig(Base):
+    """Conversation host settings; Gateway tools remain owned by Skill Runtime."""
+
+    system_prompt: str | None = None
+    conversation_dir: str | None = None
+    model: AgentModelConfig = Field(default_factory=AgentModelConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_forge_urls(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            forbidden = sorted(
+                set(value) & {"gatewayUrl", "gateway_url", "forgeUrl", "forge_url"}
+            )
+            if forbidden:
+                raise ValueError(
+                    "Forge Gateway URLs are unsupported in agentHost configuration; "
+                    "the active installed Skill is the only source: "
+                    + ", ".join(forbidden)
+                )
+        return value
+
+    @field_validator("conversation_dir")
+    @classmethod
+    def validate_conversation_dir(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("agentHost.conversationDir must not be empty")
+        return normalized
+
+
 class Config(BaseSettings):
     """Root configuration for the Forge and Skill runtime CLI."""
 
     resource_registry: ResourceRegistryConfig = Field(default_factory=ResourceRegistryConfig)
+    agent_host: AgentConfig = Field(default_factory=AgentConfig)
 
     @model_validator(mode="before")
     @classmethod
@@ -45,7 +98,18 @@ class Config(BaseSettings):
         if isinstance(value, dict) and isinstance(value.get("forge"), dict):
             unsupported = sorted(
                 set(value["forge"])
-                & {"enabled", "baseUrl", "base_url", "apiVersion", "api_version"}
+                & {
+                    "enabled",
+                    "baseUrl",
+                    "base_url",
+                    "apiVersion",
+                    "api_version",
+                    "url",
+                    "gatewayUrl",
+                    "gateway_url",
+                    "forgeUrl",
+                    "forge_url",
+                }
             )
             if unsupported:
                 raise ValueError(

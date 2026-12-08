@@ -35,7 +35,7 @@ dev = [
 ]
 
 [project.scripts]
-paos = "PhyAgentOS.cli.commands:app"
+paos = "PhyAgentOS.cli.app:app"
 
 [build-system]
 requires = ["hatchling"]
@@ -46,9 +46,20 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["PhyAgentOS"]
+exclude = [
+    "PhyAgentOS/agent_core/**",
+    "PhyAgentOS/agent_model/**",
+    "**/node_modules/**",
+    "**/package*.json",
+]
 
 [tool.hatch.build.targets.wheel.sources]
 "PhyAgentOS" = "PhyAgentOS"
+
+[tool.hatch.build.targets.wheel.force-include]
+"PhyAgentOS/agent_core/dist/worker.mjs" = "PhyAgentOS/agent_core/dist/worker.mjs"
+"PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt" = "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt"
+"PhyAgentOS/agent_core/vendor/pi-agent-core/LICENSE" = "PhyAgentOS/agent_core/licenses/pi-LICENSE"
 
 [tool.hatch.build]
 include = [
@@ -56,6 +67,11 @@ include = [
 ]
 
 [tool.hatch.build.targets.sdist]
+exclude = ["**/node_modules/**", "**/__pycache__/**"]
+artifacts = [
+    "PhyAgentOS/agent_core/dist/worker.mjs",
+    "PhyAgentOS/agent_core/dist/THIRD_PARTY_NOTICES.txt",
+]
 include = [
     "PhyAgentOS/",
     "docs/",

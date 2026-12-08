@@ -7,7 +7,7 @@ from typer.testing import CliRunner
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from PhyAgentOS.cli.commands import app  # noqa: E402
+from PhyAgentOS.cli.app import app  # noqa: E402
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 

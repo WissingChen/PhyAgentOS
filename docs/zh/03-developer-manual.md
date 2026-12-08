@@ -23,7 +23,7 @@
 
 | 模块 | 职责 |
 |:-----|:-----|
-| `cli/commands.py` | `paos skill` 与 `paos forge-node` 生命周期命令 |
+| `cli/commands/` | `paos agent`、`paos skill` 和 `paos forge-node` 的命令实现 |
 | `forge/tool_client.py` | 严格异步 HTTP client 与响应校验 |
 | `config/` | 配置 schema、加载与实例数据路径 |
 | `skill_runtime/manifest.py` | manifest v2 校验 |

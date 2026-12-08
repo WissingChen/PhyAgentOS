@@ -54,13 +54,15 @@ git clone https://github.com/PhyAgentOS/PhyAgentOS-core.git
 cd PhyAgentOS-core
 python -m venv .venv
 source .venv/bin/activate
+bash scripts/build_agent_core.sh  # source build: requires Node.js 24 and npm
 python -m pip install -e .
 ```
 
 On Windows PowerShell, replace the activation command with `.venv\Scripts\Activate.ps1`.
 
-The default configuration is `~/.PhyAgentOS/config.json`, which currently contains only
-`resourceRegistry.url`. Point it at a Registry that serves your Skills, or set
+The wheel includes the Agent worker. `paos agent` runs it with Node.js; see the [Core build instructions](PhyAgentOS/agent_core/README.md) for source installs.
+
+In `~/.PhyAgentOS/config.json`, point `resourceRegistry.url` at a Registry that serves your Skills, or set
 `PAOS_RESOURCE_REGISTRY_URL` for one shell:
 
 ```bash
