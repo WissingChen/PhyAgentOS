@@ -7,7 +7,7 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 
-HOST_MESSAGE_TYPES = {"open", "prompt", "tool_result", "abort", "close"}
+HOST_MESSAGE_TYPES = {"open", "prompt", "refresh", "tool_result", "abort", "close"}
 CORE_MESSAGE_TYPES = {
     "ready",
     "opened",
@@ -138,6 +138,9 @@ def validate_open_message(message: dict[str, Any]) -> dict[str, Any]:
     _required_str(message, "conversation_id")
     if not isinstance(message.get("system_prompt"), str):
         raise ProtocolError("open.system_prompt must be a string")
+    system_context = message.get("system_context")
+    if system_context is not None and not isinstance(system_context, str):
+        raise ProtocolError("open.system_context must be a string")
     history = message.get("history")
     if not isinstance(history, list):
         raise ProtocolError("open.history must be a list")
@@ -165,6 +168,31 @@ def validate_prompt_message(message: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("expected a prompt message")
     _required_str(message, "run_id")
     validate_history_message(message.get("message"), roles={"user"})
+    return message
+
+
+def validate_refresh_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Validate a Host `refresh` of the model-facing tool declarations and context."""
+    if message.get("type") != "refresh":
+        raise ProtocolError("expected a refresh message")
+    system_context = message.get("system_context")
+    if system_context is not None and not isinstance(system_context, str):
+        raise ProtocolError("refresh.system_context must be a string")
+    tools = message.get("tools")
+    if not isinstance(tools, list):
+        raise ProtocolError("refresh.tools must be a list")
+    names: set[str] = set()
+    for tool in tools:
+        if not isinstance(tool, dict):
+            raise ProtocolError("tool declaration must be a JSON object")
+        name = _required_str(tool, "name")
+        if name in names:
+            raise ProtocolError(f"duplicate tool declaration: {name!r}")
+        names.add(name)
+        if not isinstance(tool.get("description"), str):
+            raise ProtocolError("tool declaration description must be a string")
+        if not isinstance(tool.get("parameters"), dict):
+            raise ProtocolError("tool declaration parameters must be a JSON object")
     return message
 
 

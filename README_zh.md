@@ -60,6 +60,12 @@ Windows PowerShell 请将激活命令替换为 `.venv\Scripts\Activate.ps1`。
 
 wheel 包内已包含 Agent worker，`paos agent` 通过 Node.js 运行它。源码构建见 [Core 构建说明](PhyAgentOS/agent_core/README.md)。
 
+### 配置 Agent 模型
+
+首次运行 `paos agent` 时，如果缺少模型凭据，会先引导选择 OpenAI-compatible 供应商（DeepSeek、OpenAI、OpenRouter 或自定义端点），再填写模型和 API Key；也可以随时运行 `paos setup` 重新配置。API Key 保存在 `~/.PhyAgentOS/agent/auth.json`，权限为 `0600`，也可以选择从环境变量读取。
+
+`paos agent -m` 不会交互提问，缺少凭据时会直接报错退出。脚本使用前先运行 `paos setup`，或设置对应供应商的环境变量。
+
 在 `~/.PhyAgentOS/config.json` 中，将 `resourceRegistry.url` 指向
 提供目标 Skill 的 Registry，或在当前 shell 设置 `PAOS_RESOURCE_REGISTRY_URL`：
 

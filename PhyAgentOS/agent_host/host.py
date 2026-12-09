@@ -18,8 +18,16 @@ from PhyAgentOS.agent_host.protocol import (
     tool_result_message,
     user_message,
     validate_core_message,
+    validate_refresh_message,
 )
-from PhyAgentOS.agent_host.tool_policy import AgentToolset, RuntimeBinding, ToolPolicy
+from PhyAgentOS.agent_host.skill_tools import SkillToolset
+from PhyAgentOS.agent_host.tool_policy import (
+    AgentToolset,
+    RuntimeBinding,
+    RuntimeProvider,
+    ToolApproval,
+    ToolPolicy,
+)
 from PhyAgentOS.agent_host.worker import (
     CoreTransport,
     SubprocessCoreTransport,
@@ -74,16 +82,30 @@ class AgentHost:
         active_runtime: RuntimeBinding | None = None,
         state_store: Any | None = None,
         tool_policy: ToolPolicy | None = None,
+        skill_tools: Any | None = None,
+        skill_toolset: SkillToolset | None = None,
+        runtime_provider: RuntimeProvider | None = None,
+        approval: ToolApproval | None = None,
+        catalog: Any | None = None,
+        task_workspace: str | None = None,
     ) -> None:
         self.conversation = conversation
         self.store = store
         self.model = model
         if tool_policy is None:
+            if skill_toolset is None and skill_tools is not None:
+                skill_toolset = SkillToolset(skill_tools)
             tool_policy = ToolPolicy(
                 toolset,
                 tools=tools,
                 active_runtime=active_runtime,
                 state_store=state_store,
+                skill_toolset=skill_toolset,
+                runtime_provider=runtime_provider,
+                approval=approval,
+                catalog=catalog,
+                conversation_id=conversation.conversation_id,
+                task_workspace=task_workspace,
             )
         self.tool_policy = tool_policy
         self.toolset = tool_policy.toolset
@@ -92,6 +114,7 @@ class AgentHost:
         self._transport: CoreTransport | None = None
         self.active_runtime = tool_policy.active_runtime
         self.state_store = tool_policy.state_store
+        self._last_refresh_error: str | None = None
 
     @classmethod
     async def create(
@@ -106,6 +129,12 @@ class AgentHost:
         state_store: Any | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         transport_factory: TransportFactory | None = None,
+        skill_tools: Any | None = None,
+        skill_toolset: SkillToolset | None = None,
+        runtime_provider: RuntimeProvider | None = None,
+        approval: ToolApproval | None = None,
+        catalog: Any | None = None,
+        task_workspace: str | None = None,
     ) -> AgentHost:
         """Load or create a conversation and discover its first read-only Query."""
         if active_runtime is not None and client is not None:
@@ -113,6 +142,8 @@ class AgentHost:
         conversation = store.load_or_create(conversation_id)
         if active_runtime is not None:
             client = active_runtime.client
+        if skill_toolset is None and skill_tools is not None:
+            skill_toolset = SkillToolset(skill_tools)
         policy = None
         if client is not None:
             policy = await ToolPolicy.from_client(
@@ -120,6 +151,12 @@ class AgentHost:
                 tool_ids=tool_ids,
                 active_runtime=active_runtime,
                 state_store=state_store,
+                skill_toolset=skill_toolset,
+                runtime_provider=runtime_provider,
+                approval=approval,
+                catalog=catalog,
+                conversation_id=conversation.conversation_id,
+                task_workspace=task_workspace,
             )
         host = cls(
             conversation,
@@ -130,6 +167,12 @@ class AgentHost:
             active_runtime=active_runtime,
             state_store=state_store,
             tool_policy=policy,
+            skill_tools=skill_tools,
+            skill_toolset=skill_toolset,
+            runtime_provider=runtime_provider,
+            approval=approval,
+            catalog=catalog,
+            task_workspace=task_workspace,
         )
         await host.start()
         return host
@@ -143,16 +186,23 @@ class AgentHost:
         return self.tool_policy.tools
 
     @property
+    def tool_declarations(self) -> list[dict[str, Any]]:
+        """All model-facing declarations, including stable Skill-management tools."""
+        return self.tool_policy.declarations
+
+    @property
     def core_pid(self) -> int | None:
         transport = self._transport
         return getattr(transport, "pid", None)
 
     async def start(self) -> None:
         """Start the Core if needed and replay Host history into it."""
+        await self._refresh_tools(allow_rebind=False)
         await self._ensure_core()
 
     async def restart_core(self) -> None:
         """Drop the current Core and rebuild it from Host-owned history."""
+        await self._refresh_tools(allow_rebind=False)
         await self._drop_core()
         await self._ensure_core()
 
@@ -166,7 +216,9 @@ class AgentHost:
         message = user_message(text, timestamp=time.time())
         run_id = f"run_{uuid.uuid4().hex}"
         try:
+            await self._refresh_tools(allow_rebind=False)
             await self._ensure_core()
+            await self._send_refresh()
             self.conversation.append(message)
             self.store.save(self.conversation)
             transport = self._require_transport()
@@ -214,6 +266,7 @@ class AgentHost:
                 if message_type == "message":
                     assistant = incoming["message"]
                     if assistant.get("stopReason") not in {"error", "aborted"}:
+                        self.tool_policy.observe_assistant_message()
                         self.conversation.append(assistant)
                         self.store.save(self.conversation)
                         last_assistant_text = _assistant_text(assistant)
@@ -303,8 +356,9 @@ class AgentHost:
         return build_open_message(
             conversation_id=self.conversation_id,
             system_prompt=self.system_prompt,
+            system_context=self._context_text(),
             messages=self.conversation.messages,
-            tools=self.tools,
+            tools=self.tool_policy.declarations,
             model=self.model,
         )
 
@@ -320,6 +374,10 @@ class AgentHost:
             arguments,
             caller_id=caller_id,
         )
+        runtime_changed = bool(
+            isinstance(result.details, dict)
+            and result.details.get("runtime_changed")
+        )
 
         canonical = tool_result_message(
             tool_call_id=tool_call_id,
@@ -331,6 +389,12 @@ class AgentHost:
         )
         self.conversation.append(canonical)
         self.store.save(self.conversation)
+
+        # Lifecycle operations change the executable tool set. Refresh and
+        # announce the new declarations before the model can issue another call.
+        await self._refresh_tools(allow_rebind=runtime_changed)
+        await self._send_refresh()
+
         transport = self._require_transport()
         wire: dict[str, Any] = {
             "type": "tool_result",
@@ -343,6 +407,33 @@ class AgentHost:
         if result.details is not None:
             wire["details"] = result.details
         await transport.send(wire)
+
+    async def _refresh_tools(self, *, allow_rebind: bool) -> None:
+        try:
+            await self.tool_policy.refresh(allow_rebind=allow_rebind)
+            self._last_refresh_error = None
+        except Exception as error:
+            # The last known declarations stay usable; the context reports why
+            # they could not be refreshed.
+            self._last_refresh_error = f"{type(error).__name__}: {error}"
+
+    async def _send_refresh(self) -> None:
+        transport = self._require_transport()
+        refresh = {
+            "type": "refresh",
+            "tools": self.tool_policy.declarations,
+            "system_context": self._context_text(),
+        }
+        validate_refresh_message(refresh)
+        await transport.send(refresh)
+
+    def _context_text(self) -> str:
+        context = self.tool_policy.context_text()
+        if self._last_refresh_error:
+            context += (
+                "\nHost declaration refresh error: " + self._last_refresh_error
+            )
+        return context
 
     def _normalize_history_and_save(self) -> None:
         normalized = normalize_history_for_model(self.conversation.messages)
@@ -381,5 +472,7 @@ __all__ = [
     "CoreUnavailableError",
     "RunResult",
     "RuntimeBinding",
+    "RuntimeProvider",
+    "ToolApproval",
     "ToolPolicy",
 ]

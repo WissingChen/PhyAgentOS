@@ -52,90 +52,48 @@ def _install_skill_bundle(
     expected_version: str | None = None,
     index: str | None = None,
 ) -> None:
-    import tempfile
-
-    from PhyAgentOS.skill_runtime.catalog import SkillCatalog, SkillNotFoundError
+    from PhyAgentOS.skill_runtime.catalog import SkillCatalog
+    from PhyAgentOS.skill_runtime.installation import install_skill_bundle
     from PhyAgentOS.skill_runtime.installer import NodeInstaller, SkillInstaller
-    from PhyAgentOS.skill_runtime.registry import (
-        DownloadCache,
-        RegistryClient,
-        StaticPackageIndex,
-    )
+    from PhyAgentOS.skill_runtime.registry import DownloadCache, StaticPackageIndex
     from PhyAgentOS.skill_runtime.state import RuntimeStateStore
 
+    state_store = RuntimeStateStore()
     with download_progress(console) as report:
         cache = DownloadCache(progress=report)
         try:
-            with tempfile.TemporaryDirectory(prefix="paos-skill-preview-") as directory:
-                preview_root = Path(directory)
-                preview = SkillInstaller(
-                    preview_root / "skills",
-                    state_store=RuntimeStateStore(preview_root / "run"),
-                ).install(
-                    archive,
-                    expected_sha256=expected_sha256,
-                )
-                if expected_version is not None and preview.version != expected_version:
-                    raise RuntimeError(
-                        f"Registry returned Skill {preview.name!r} version "
-                        f"{preview.version!r}; requested version was {expected_version!r}"
-                    )
-                node_installer = NodeInstaller()
-                missing_nodes = [
-                    (node_id, lock)
-                    for node_id, lock in sorted(preview.artifacts.nodes.items())
-                    if not node_installer.satisfies(lock)
-                ]
-                if missing_nodes and (
-                    index is not None or preview.artifacts.resolver == "registry"
-                ):
-                    source = StaticPackageIndex(index) if index else RegistryClient()
-                    with source:
-                        for node_id, lock in missing_nodes:
-                            node_artifact = source.node(
-                                lock.artifact_id,
-                                expected_sha256=lock.sha256,
-                            )
-                            if node_artifact.sha256 != lock.sha256:
-                                raise RuntimeError(
-                                    f"Registry digest for Node {node_id!r} does not match "
-                                    "Skill lock"
-                                )
-                            node_archive = cache.download(node_artifact)
-                            installed = node_installer.install(node_archive, lock)
-                            if not node_installer.satisfies(lock):
-                                raise RuntimeError(
-                                    f"Node executable {installed!s} does not satisfy Skill lock"
-                                )
-                    missing_nodes = []
-                try:
-                    local = SkillCatalog().get(preview.name)
-                except SkillNotFoundError:
-                    local = None
-                if local == preview:
-                    if missing_nodes:
-                        names = ", ".join(node_id for node_id, _ in missing_nodes)
-                        console.print(
-                            f"[yellow]Skill [cyan]{preview.name}[/cyan] is installed; "
-                            f"install locked Node(s) locally before start: {names}[/yellow]"
-                        )
-                    else:
-                        console.print(
-                            f"[green]✓[/green] Skill [cyan]{preview.name}[/cyan] "
-                            f"{preview.version} is already ready"
-                        )
-                    return
-                manifest = SkillInstaller().install(
-                    archive,
-                    expected_sha256=expected_sha256,
-                )
+            outcome = install_skill_bundle(
+                archive,
+                expected_sha256=expected_sha256,
+                expected_version=expected_version,
+                source_factory=(
+                    (lambda: StaticPackageIndex(index)) if index else None
+                ),
+                cache=cache,
+                catalog=SkillCatalog(),
+                installer=SkillInstaller(state_store=state_store),
+                node_installer=NodeInstaller(state_store=state_store),
+            )
         finally:
             cache.close()
+    if outcome.status == "already_installed":
+        if outcome.missing_nodes:
+            names = ", ".join(outcome.missing_nodes)
+            console.print(
+                f"[yellow]Skill [cyan]{outcome.name}[/cyan] is installed; "
+                f"install locked Node(s) locally before start: {names}[/yellow]"
+            )
+        else:
+            console.print(
+                f"[green]✓[/green] Skill [cyan]{outcome.name}[/cyan] "
+                f"{outcome.version} is already ready"
+            )
+        return
     console.print(
-        f"[green]✓[/green] Installed Skill [cyan]{manifest.name}[/cyan] {manifest.version}"
+        f"[green]✓[/green] Installed Skill [cyan]{outcome.name}[/cyan] {outcome.version}"
     )
-    if missing_nodes:
-        names = ", ".join(node_id for node_id, _ in missing_nodes)
+    if outcome.missing_nodes:
+        names = ", ".join(outcome.missing_nodes)
         console.print(
             f"[yellow]Install locked Node(s) locally before start: {names}[/yellow]"
         )

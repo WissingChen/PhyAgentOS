@@ -7,7 +7,6 @@ from typing import Any, Sequence
 from PhyAgentOS.agent_host.config import ModelConfig
 from PhyAgentOS.agent_host.history import normalize_history_for_model
 from PhyAgentOS.agent_host.protocol import PROTOCOL_VERSION
-from PhyAgentOS.forge.agent_tools import ForgeQueryTool
 
 
 def build_open_message(
@@ -15,17 +14,23 @@ def build_open_message(
     conversation_id: str,
     system_prompt: str,
     messages: list[dict[str, Any]],
-    tools: Sequence[ForgeQueryTool],
+    tools: Sequence[Any],
     model: ModelConfig,
+    system_context: str = "",
 ) -> dict[str, Any]:
     """Build the ``open`` message that projects Host history into Core state."""
+    declarations = [
+        dict(tool.declaration()) if hasattr(tool, "declaration") else dict(tool)
+        for tool in tools
+    ]
     return {
         "type": "open",
         "protocol_version": PROTOCOL_VERSION,
         "conversation_id": conversation_id,
         "system_prompt": system_prompt,
+        "system_context": system_context,
         "history": normalize_history_for_model(messages),
-        "tools": [tool.declaration() for tool in tools],
+        "tools": declarations,
         "model": model.to_wire(),
     }
 

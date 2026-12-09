@@ -61,6 +61,8 @@ export interface OpenMessage {
 	protocol_version: number;
 	conversation_id: string;
 	system_prompt: string;
+	/** Host-owned PAOS Forge/Skill context; replaced by every refresh. */
+	system_context?: string;
 	history: HistoryMessage[];
 	tools: ToolDeclaration[];
 	model: ModelConfig;
@@ -70,6 +72,14 @@ export interface PromptMessage {
 	type: "prompt";
 	run_id: string;
 	message: UserMessage;
+}
+
+export interface RefreshMessage {
+	type: "refresh";
+	/** Full replacement of the Host-owned system context section. */
+	system_context?: string;
+	/** Full replacement of the model-visible and executable tool set. */
+	tools: ToolDeclaration[];
 }
 
 export interface ToolResultWireMessage {
@@ -94,6 +104,7 @@ export interface CloseMessage {
 export type IncomingMessage =
 	| OpenMessage
 	| PromptMessage
+	| RefreshMessage
 	| ToolResultWireMessage
 	| AbortMessage
 	| CloseMessage;
@@ -167,6 +178,8 @@ export function decodeIncomingMessage(line: string): IncomingMessage {
 			return validateOpen(parsed);
 		case "prompt":
 			return validatePrompt(parsed);
+		case "refresh":
+			return validateRefresh(parsed);
 		case "tool_result":
 			return validateToolResult(parsed);
 		case "abort":
@@ -212,14 +225,41 @@ function validateOpen(value: Record<string, unknown>): OpenMessage {
 	if (model.fakeResponses !== undefined && !Array.isArray(model.fakeResponses)) {
 		throw new ProtocolError("open.model.fakeResponses must be an array");
 	}
+	if (value.system_context !== undefined && typeof value.system_context !== "string") {
+		throw new ProtocolError("open.system_context must be a string");
+	}
 	return {
 		type: "open",
 		protocol_version: PROTOCOL_VERSION,
 		conversation_id: requiredString(value, "conversation_id"),
 		system_prompt: typeof value.system_prompt === "string" ? value.system_prompt : fail("open.system_prompt must be a string"),
+		...(typeof value.system_context === "string" ? { system_context: value.system_context } : {}),
 		history: history.map((entry) => validateHistoryMessage(entry)),
 		tools: tools.map((entry) => validateToolDeclaration(entry)),
 		model: model as unknown as ModelConfig,
+	};
+}
+
+function validateRefresh(value: Record<string, unknown>): RefreshMessage {
+	if (value.system_context !== undefined && typeof value.system_context !== "string") {
+		throw new ProtocolError("refresh.system_context must be a string");
+	}
+	const tools = value.tools;
+	if (!Array.isArray(tools)) {
+		throw new ProtocolError("refresh.tools must be an array");
+	}
+	const declarations = tools.map((entry) => validateToolDeclaration(entry));
+	const names = new Set<string>();
+	for (const declaration of declarations) {
+		if (names.has(declaration.name)) {
+			throw new ProtocolError(`duplicate tool declaration: ${declaration.name}`);
+		}
+		names.add(declaration.name);
+	}
+	return {
+		type: "refresh",
+		...(typeof value.system_context === "string" ? { system_context: value.system_context } : {}),
+		tools: declarations,
 	};
 }
 

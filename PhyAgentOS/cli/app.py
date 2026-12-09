@@ -18,6 +18,7 @@ import typer
 
 from PhyAgentOS import __logo__, __version__
 from PhyAgentOS.cli.commands.agent import agent_chat
+from PhyAgentOS.cli.commands.agent_setup import agent_setup
 from PhyAgentOS.cli.commands.forge_node import forge_node_app
 from PhyAgentOS.cli.commands.skill import skill_app
 from PhyAgentOS.cli.common import console
@@ -29,6 +30,7 @@ app = typer.Typer(
 )
 
 app.command("agent")(agent_chat)
+app.command("setup")(agent_setup)
 app.add_typer(skill_app, name="skill")
 app.add_typer(forge_node_app, name="forge-node")
 

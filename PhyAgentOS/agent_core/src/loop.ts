@@ -3,6 +3,7 @@
 import {
 	Agent,
 	type AgentEvent,
+	type AgentMessage,
 	type AgentTool,
 } from "../vendor/pi-agent-core/src/index.ts";
 import type {
@@ -63,6 +64,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 	let agent: Agent | null = null;
 	let unsubscribe: (() => void) | null = null;
 	let active: ActiveRun | null = null;
+	let systemContext = "";
 	const modelRuntimeFactory = options.modelRuntimeFactory ?? createModelRuntime;
 
 	const send = async (message: OutgoingMessage): Promise<void> => {
@@ -78,6 +80,7 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 				agent = null;
 				runtime = null;
 				opened = null;
+				systemContext = message.system_context ?? "";
 				let nextRuntime: ModelRuntime;
 				try {
 					nextRuntime = modelRuntimeFactory(message.model);
@@ -96,6 +99,14 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 					},
 					streamFn: nextRuntime.streamFn,
 					toolExecution: "sequential",
+					transformContext: async (messages) =>
+						injectSystemContext(messages, systemContext),
+					prepareNextTurnWithContext: async (turn) => ({
+						context: {
+							...turn.context,
+							tools: nextAgent.state.tools.slice(),
+						},
+					}),
 				});
 				unsubscribe = nextAgent.subscribe(async (event) => {
 					await handleAgentEvent(event);
@@ -134,6 +145,17 @@ export function createAgentCore(options: CoreOptions): AgentCore {
 						active = null;
 					}
 				});
+				return;
+			}
+			case "refresh": {
+				if (!opened || !agent) {
+					await send({ type: "error", message: "refresh arrived before open" });
+					return;
+				}
+				systemContext = message.system_context ?? "";
+				agent.state.tools = message.tools.map((tool) =>
+					createHostTool(tool),
+				);
 				return;
 			}
 			case "tool_result": {
@@ -415,4 +437,26 @@ function lastAssistantMessage(messages: Message[]): PiAssistantMessage | undefin
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+const PAOS_CONTEXT_SECTION = "paos_forge_skill_context";
+
+/**
+ * Inject the latest Host-owned Forge/Skill context into the request projection.
+ * It is request-time only: it never enters the saved transcript or tool history.
+ */
+function injectSystemContext(
+	messages: AgentMessage[],
+	context: string,
+): AgentMessage[] {
+	if (context.trim().length === 0) return messages;
+	const update: AgentMessage = {
+		role: "system",
+		content: "",
+		sections: { [PAOS_CONTEXT_SECTION]: context },
+		timestamp: 0,
+	};
+	const firstNonSystem = messages.findIndex((message) => message.role !== "system");
+	const index = firstNonSystem === -1 ? messages.length : firstNonSystem;
+	return [...messages.slice(0, index), update, ...messages.slice(index)];
 }

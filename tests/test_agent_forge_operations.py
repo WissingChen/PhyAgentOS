@@ -1,0 +1,1356 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import httpx
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from PhyAgentOS.forge.agent_operations import build_forge_agent_operations
+from PhyAgentOS.forge.agent_task import (
+    AgentTaskError,
+    AgentTaskOutcome,
+    AgentTaskStatus,
+    AgentTaskStore,
+    ToolExecutionRecord,
+    tool_status_from_response,
+)
+from PhyAgentOS.forge.task_recovery import reconcile_runtime_references
+from PhyAgentOS.forge.tool_binding import (
+    ForgeSkillBindingError,
+    ForgeSkillBindingResolver,
+)
+from PhyAgentOS.forge.tool_client import ForgeToolClient
+from PhyAgentOS.skill_runtime.state import RuntimeState, RuntimeStateStore
+
+
+def _query_spec() -> dict[str, Any]:
+    return {
+        "tool_id": "demo.query",
+        "endpoint_id": "demo.query_endpoint",
+        "operation": "read",
+        "semantics": "query",
+        "description": "Read demo state.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"detail": {"type": "boolean"}},
+            "additionalProperties": False,
+        },
+    }
+
+
+def _action_spec(tool_id: str = "demo.action") -> dict[str, Any]:
+    return {
+        "tool_id": tool_id,
+        "endpoint_id": "demo.action_endpoint",
+        "operation": "move",
+        "semantics": "action",
+        "description": "Move the demo robot.",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+
+
+def _session_spec() -> dict[str, Any]:
+    return {
+        "tool_id": "demo.session",
+        "endpoint_id": "demo.session_endpoint",
+        "operation": "stream",
+        "semantics": "session",
+        "description": "Stream demo state.",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+
+
+def _ok(data: dict[str, Any], status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json={"ok": True, "data": data})
+
+
+class MockGateway:
+    """Small in-memory Gateway contract; no hardware and no real network."""
+
+    def __init__(self) -> None:
+        self.specs = {
+            "demo.query": _query_spec(),
+            "demo.action": _action_spec(),
+            "demo.session": _session_spec(),
+        }
+        self.context_ready = {
+            "demo.query": True,
+            "demo.action": True,
+            "demo.session": True,
+        }
+        self.action_behavior = "accept"
+        self.invocations: dict[str, dict[str, Any]] = {}
+        self.requests: list[tuple[str, str, dict[str, Any] | None]] = []
+        self._next = 0
+
+    def client(self) -> ForgeToolClient:
+        return ForgeToolClient(
+            "http://gateway.test",
+            transport=httpx.MockTransport(self.handler),
+        )
+
+    def _invocation(self, semantics: str) -> str:
+        self._next += 1
+        invocation_id = f"inv_{semantics}_{self._next}"
+        self.invocations[invocation_id] = {
+            "semantics": semantics,
+            "phase": "accepted",
+            "result": None,
+        }
+        return invocation_id
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content) if request.content else None
+        path = request.url.path
+        self.requests.append((request.method, path, payload))
+        if request.method == "GET" and path == "/tools":
+            return _ok(
+                {
+                    "gateway_identity": "gw_test",
+                    "tools": list(self.specs.values()),
+                }
+            )
+        if request.method == "GET" and path.startswith("/tools/"):
+            if path.endswith("/context"):
+                tool_id = path[len("/tools/") : -len("/context")]
+                if tool_id not in self.specs:
+                    return httpx.Response(404, json={"ok": False, "msg": "unknown tool"})
+                ready = self.context_ready.get(tool_id, True)
+                return _ok(
+                    {
+                        "tool_id": tool_id,
+                        "ready": ready,
+                        "binding_error": None if ready else "not bound",
+                    }
+                )
+            tool_id = path[len("/tools/") :]
+            spec = self.specs.get(tool_id)
+            if spec is None:
+                return httpx.Response(404, json={"ok": False, "msg": "unknown tool"})
+            return _ok(spec)
+        if request.method == "POST" and path == "/tools/demo.query_endpoint/read:invoke":
+            return _ok(
+                {
+                    "response": {
+                        "outcome": "completed",
+                        "result": {
+                            "status": "succeeded",
+                            "outputs": {"name": "piper", "dof": 7},
+                        },
+                    }
+                }
+            )
+        if request.method == "POST" and path == "/tools/demo.action:invoke":
+            if self.action_behavior == "timeout":
+                raise httpx.ReadTimeout("no action reply", request=request)
+            if self.action_behavior == "pre_dispatch_rejection":
+                return httpx.Response(
+                    503,
+                    json={
+                        "ok": False,
+                        "error": {
+                            "code": "FORGE_TOOL_ENDPOINT_UNAVAILABLE",
+                            "message": "endpoint unavailable",
+                            "retryable": True,
+                        },
+                    },
+                )
+            invocation_id = self._invocation("action")
+            if self.action_behavior == "lost_response":
+                return httpx.Response(
+                    504,
+                    json={
+                        "ok": False,
+                        "error": {
+                            "code": "FORGE_TOOL_INVOKE_TIMEOUT",
+                            "message": "response lost after admission",
+                            "retryable": False,
+                        },
+                        "data": {
+                            "invocation_id": invocation_id,
+                            "attempt_id": f"attempt_{invocation_id}",
+                        },
+                    },
+                )
+            return _ok(
+                {
+                    "invocation_id": invocation_id,
+                    "attempt_id": f"attempt_{invocation_id}",
+                },
+                status=202,
+            )
+        if request.method == "POST" and path == "/tools/demo.session:invoke":
+            invocation_id = self._invocation("session")
+            return _ok(
+                {
+                    "invocation_id": invocation_id,
+                    "attempt_id": f"attempt_{invocation_id}",
+                },
+                status=202,
+            )
+        if path.startswith("/invocations/"):
+            parts = path[len("/invocations/") :].split("/")
+            invocation_id = parts[0]
+            invocation = self.invocations.get(invocation_id)
+            if invocation is None:
+                return httpx.Response(404, json={"ok": False, "msg": "unknown invocation"})
+            if request.method == "POST" and len(parts) == 2 and parts[1] == "cancel":
+                return _ok(
+                    {
+                        "invocation_id": invocation_id,
+                        "cancel_status": "requested",
+                        "terminal_proven": False,
+                    },
+                    status=202,
+                )
+            if request.method == "POST" and len(parts) == 2 and parts[1] == "stop":
+                return _ok(
+                    {
+                        "invocation_id": invocation_id,
+                        "status": "requested",
+                        "terminal_proven": False,
+                    },
+                    status=202,
+                )
+            if request.method == "GET" and len(parts) == 1:
+                return _ok(
+                    {
+                        "invocation_id": invocation_id,
+                        "phase": invocation["phase"],
+                    }
+                )
+            if request.method == "GET" and len(parts) == 2 and parts[1] == "result":
+                if invocation["result"] is None:
+                    return _ok(
+                        {
+                            "invocation_id": invocation_id,
+                            "status": "pending",
+                        },
+                        status=202,
+                    )
+                return _ok(
+                    {
+                        "invocation_id": invocation_id,
+                        "status": "available",
+                        "result": invocation["result"],
+                    }
+                )
+        return httpx.Response(404, json={"ok": False, "msg": f"unhandled {path}"})
+
+
+def _runtime(client: ForgeToolClient) -> SimpleNamespace:
+    return SimpleNamespace(
+        skill_name="demo-skill",
+        skill_version="1.0.0",
+        profile="sim",
+        runtime_instance_id="runtime_test",
+        gateway_url="http://gateway.test",
+        gateway_identity="gw_test",
+        client=client,
+    )
+
+
+class Env:
+    def __init__(
+        self,
+        tmp_path: Path,
+        gateway: MockGateway,
+        *,
+        approval: bool | None | Callable[[Any], Any] = True,
+        origin_session_key: str | None = "conversation_test",
+        allow_unowned_tasks: bool = False,
+        client: Any | None = None,
+    ) -> None:
+        self.gateway = gateway
+        self.client = client if client is not None else gateway.client()
+        self.runtime = _runtime(self.client)
+        self.invocations: set[str] = set()
+        self.sessions: set[str] = set()
+        self.bindings: set[str] = set()
+        self.approval_requests: list[Any] = []
+
+        async def approve(request: Any) -> bool:
+            self.approval_requests.append(request)
+            if callable(approval):
+                decision = approval(request)
+                if asyncio.iscoroutine(decision):
+                    decision = await decision
+                return bool(decision)
+            return bool(approval)
+
+        approval_handler = approve if approval is not None else None
+        self.ops = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=self.client,
+            runtime=self.runtime,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            runtime_invocation_ids=self.invocations,
+            runtime_session_ids=self.sessions,
+            runtime_task_binding_ids=self.bindings,
+            origin_session_key=origin_session_key,
+            allow_unowned_tasks=allow_unowned_tasks,
+            approval=approval_handler,
+        )
+
+    async def close(self) -> None:
+        await self.client.close()
+
+
+async def _call(
+    env: Any,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    caller_id: str = "paos:test",
+) -> Any:
+    ops = env.ops if hasattr(env, "ops") else env
+    tool = ops.get(name)
+    assert tool is not None
+    return await ops.invoke(tool, arguments, caller_id=caller_id)
+
+
+async def _create_task(env: Env, description: str = "demo task") -> str:
+    result = await _call(env, "forge_task_create", {"task_description": description})
+    assert result.is_error is False, result.content
+    return result.details["task_id"]
+
+
+def _posts(gateway: MockGateway, start: int = 0) -> list[tuple[str, str, dict[str, Any] | None]]:
+    return [
+        item for item in gateway.requests[start:] if item[0] == "POST"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_binding_freezes_specs_and_rejects_drift(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    client = gateway.client()
+    runtime = _runtime(client)
+    resolver = ForgeSkillBindingResolver(runtime)
+    try:
+        candidate = await resolver.preview(["demo.query", "demo.action"])
+        binding = await resolver.freeze(candidate, task_id="task_probe")
+        assert binding.tool("demo.action").semantics == "action"
+        assert binding.tool_ids == ("demo.action", "demo.query")
+        assert binding.gateway_identity == "gw_test"
+
+        with pytest.raises(ForgeSkillBindingError, match="not action"):
+            await resolver.validate_tool(binding, "demo.query", "action")
+
+        gateway.specs["demo.action"]["description"] = "changed after binding"
+        with pytest.raises(ForgeSkillBindingError, match="changed"):
+            await resolver.validate_tool(binding, "demo.action", "action")
+
+        gateway.context_ready["demo.session"] = False
+        with pytest.raises(ForgeSkillBindingError, match="not ready"):
+            await resolver.preview(["demo.action", "demo.session"])
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_task_creation_rechecks_activation_candidate(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    client = gateway.client()
+    runtime = _runtime(client)
+    resolver = ForgeSkillBindingResolver(runtime)
+    try:
+        candidate = await resolver.preview(["demo.query", "demo.action"])
+        gateway.specs["demo.query"]["description"] = "changed after activation"
+        ops = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=client,
+            runtime=runtime,
+            binding_candidate=candidate,
+            origin_session_key="conversation_test",
+        )
+        result = await _call(
+            ops, "forge_task_create", {"task_description": "must not be stored"}
+        )
+        assert result.is_error is True
+        assert "changed after preview" in result.content[0]["text"]
+        assert ops.coordinator.store.active() is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_task_bound_query_is_durable_and_finalizes(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        result = await _call(
+            env,
+            "forge_tool_query",
+            {
+                "task_id": task_id,
+                "tool_id": "demo.query",
+                "arguments": {"detail": True},
+            },
+        )
+        assert result.is_error is False
+        assert "completed for AgentTask" in result.content[0]["text"]
+        record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert record.status == "succeeded"
+        assert record.caller_id.startswith(f"paos:{task_id}:tool_")
+        assert record.host_caller_id == "paos:test"
+        assert env.ops.coordinator.get_task(task_id).origin_session_key == (
+            "conversation_test"
+        )
+        query_posts = [
+            item
+            for item in gateway.requests
+            if item[0] == "POST"
+            and item[1] == "/tools/demo.query_endpoint/read:invoke"
+        ]
+        assert len(query_posts) == 1
+        assert query_posts[0][2]["caller_id"] == record.caller_id
+
+        final = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert final.is_error is False
+        assert final.details["task"]["status"] == "succeeded"
+        assert final.details["outcome"] == "tool_execution_succeeded"
+        assert final.details["semantic_verification"] == "not_performed"
+        assert "not semantic verification" in final.content[0]["text"]
+
+        reopened = AgentTaskStore(tmp_path)
+        assert reopened.get(task_id).status == AgentTaskStatus.SUCCEEDED
+        assert reopened.get(task_id).outcome == AgentTaskOutcome.TOOL_EXECUTION_SUCCEEDED
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_action_admission_is_not_completion(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert started.is_error is False
+        assert "Admission is not completion" in started.content[0]["text"]
+        invocation_id = started.details["invocation_id"]
+        assert invocation_id in env.invocations
+        first_record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert first_record.status == "accepted"
+        assert first_record.host_caller_id == "paos:test"
+        assert env.approval_requests[-1].action == "start_action"
+        assert env.approval_requests[-1].caller_id == "paos:test"
+        assert env.approval_requests[-1].origin_session_key == "conversation_test"
+        assert env.approval_requests[-1].binding_id == first_record.skill_binding_id
+        assert (
+            env.approval_requests[-1].tool_spec_sha256
+            == first_record.tool_spec_sha256
+        )
+        assert (
+            env.approval_requests[-1].runtime_instance_id
+            == env.runtime.runtime_instance_id
+        )
+        second = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {"other": True}},
+        )
+        assert second.is_error is True
+        assert "non-terminal" in second.content[0]["text"]
+
+        blocked = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert blocked.is_error is True
+        assert "non-terminal" in blocked.content[0]["text"]
+
+        gateway.invocations[invocation_id]["phase"] = "running"
+        status = await _call(
+            env,
+            "forge_tool_action_status",
+            {"task_id": task_id, "invocation_id": invocation_id},
+        )
+        assert status.is_error is False
+        assert status.details["status"] == "running"
+        assert "not a terminal state" in status.content[0]["text"]
+        assert (await _call(env, "forge_task_finalize", {"task_id": task_id})).is_error
+
+        gateway.invocations[invocation_id]["phase"] = "completed"
+        gateway.invocations[invocation_id]["result"] = {
+            "status": "succeeded",
+            "outputs": {"moved": True},
+        }
+        result = await _call(
+            env,
+            "forge_tool_action_result",
+            {"task_id": task_id, "invocation_id": invocation_id},
+        )
+        assert result.is_error is False
+        assert result.details["status"] == "succeeded"
+
+        final = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert final.is_error is False
+        assert final.details["task"]["status"] == "succeeded"
+        assert final.details["outcome"] == "tool_execution_succeeded"
+        assert final.details["semantic_verification"] == "not_performed"
+        assert invocation_id not in env.invocations
+        assert not env.bindings
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_lost_action_response_is_unknown_and_reconciled_without_post(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    gateway.action_behavior = "lost_response"
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert started.is_error is True
+        assert started.details["remote_state"] == "unknown"
+        task = env.ops.coordinator.get_task(task_id)
+        record = task.execution_records[0]
+        assert record.status == "unknown"
+        assert record.invocation_id
+        invocation_id = record.invocation_id
+        assert invocation_id in env.invocations
+        assert task.binding_id in env.bindings
+
+        before = len(gateway.requests)
+        resend = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert resend.is_error is True
+        assert "reconcile" in resend.content[0]["text"]
+        assert len(gateway.requests) == before
+
+        gateway.invocations[invocation_id]["phase"] = "succeeded"
+        gateway.invocations[invocation_id]["result"] = {
+            "status": "succeeded",
+            "outputs": {"moved": True},
+        }
+        client2 = gateway.client()
+        runtime2 = _runtime(client2)
+        ops2 = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=client2,
+            runtime=runtime2,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            runtime_invocation_ids=env.invocations,
+            runtime_session_ids=env.sessions,
+            runtime_task_binding_ids=env.bindings,
+            origin_session_key="conversation_test",
+        )
+        try:
+            post_count = len(_posts(gateway))
+            report = await ops2.reconcile()
+            assert record.record_id in report.reconciled
+            assert invocation_id in report.released_invocations
+            assert len(_posts(gateway)) == post_count
+            assert (
+                ops2.coordinator.get_task(task_id).execution_records[0].status
+                == "succeeded"
+            )
+            final = await _call(ops2, "forge_task_finalize", {"task_id": task_id})
+            assert final.is_error is False
+            assert invocation_id not in env.invocations
+            assert not env.bindings
+        finally:
+            await client2.close()
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_timeout_without_invocation_identity_is_not_resent(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    gateway.action_behavior = "timeout"
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert started.is_error is True
+        assert started.details["remote_state"] == "unknown"
+        record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert record.status == "unknown"
+        assert record.invocation_id is None
+        assert not env.invocations
+
+        before = len(gateway.requests)
+        report = await env.ops.reconcile()
+        assert any("no remote invocation identity" in item for item in report.unresolved)
+        assert len(gateway.requests) > before
+        assert not _posts(gateway, before)
+        assert env.ops.coordinator.get_task(task_id).execution_records[0].status == (
+            "unknown"
+        )
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_pre_dispatch_rejection_can_be_retried(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    gateway.action_behavior = "pre_dispatch_rejection"
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        rejected = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert rejected.is_error is True
+        record = env.ops.coordinator.get_task(task_id).execution_records[0]
+        assert record.status == "failed"
+        assert record.rejected_before_dispatch is True
+        assert not env.invocations
+
+        gateway.action_behavior = "accept"
+        accepted = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert accepted.is_error is False
+        assert accepted.details["invocation_id"] in env.invocations
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_task_and_shared_session_ownership(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        task_session = await _call(
+            env,
+            "forge_tool_start_session",
+            {
+                "task_id": task_id,
+                "tool_id": "demo.session",
+                "arguments": {},
+                "ownership": "task",
+            },
+        )
+        assert task_session.is_error is False
+        task_invocation = task_session.details["invocation_id"]
+        assert "must be stopped before" in task_session.content[0]["text"]
+
+        stopped = await _call(
+            env,
+            "forge_tool_stop_session",
+            {"task_id": task_id, "invocation_id": task_invocation},
+        )
+        assert stopped.is_error is False
+        assert stopped.details["stopped"] is False
+        assert "not proof" in stopped.content[0]["text"]
+        assert (await _call(env, "forge_task_finalize", {"task_id": task_id})).is_error
+
+        gateway.invocations[task_invocation]["phase"] = "stopped"
+        observed = await _call(
+            env,
+            "forge_tool_session_status",
+            {"task_id": task_id, "invocation_id": task_invocation},
+        )
+        assert observed.details["status"] == "stopped"
+
+        shared_session = await _call(
+            env,
+            "forge_tool_start_session",
+            {
+                "task_id": task_id,
+                "tool_id": "demo.session",
+                "arguments": {},
+                "ownership": "shared",
+            },
+        )
+        assert shared_session.is_error is False
+        shared_invocation = shared_session.details["invocation_id"]
+        protected = await _call(
+            env,
+            "forge_tool_stop_session",
+            {"task_id": task_id, "invocation_id": shared_invocation},
+        )
+        assert protected.is_error is True
+        assert "must be stopped by its Runtime owner" in protected.content[0]["text"]
+
+        invalid = await _call(
+            env,
+            "forge_tool_start_session",
+            {
+                "task_id": task_id,
+                "tool_id": "demo.session",
+                "arguments": {},
+                "ownership": "runtime",
+            },
+        )
+        assert invalid.is_error is True
+        assert "ownership" in invalid.content[0]["text"]
+
+        final = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert final.is_error is False
+        assert final.details["task"]["status"] == "succeeded"
+        assert task_invocation not in env.sessions
+        assert shared_invocation in env.sessions
+        assert env.bindings  # shared Session still owns a Runtime reference
+
+        gateway.invocations[shared_invocation]["phase"] = "stopped"
+        report = await env.ops.reconcile()
+        assert shared_invocation in report.released_sessions
+        assert not env.sessions
+        assert not env.bindings
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_invocation_ownership_is_checked_before_gateway_access(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        first = await _create_task(env, "first task")
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": first, "tool_id": "demo.action", "arguments": {}},
+        )
+        invocation_id = started.details["invocation_id"]
+        gateway.invocations[invocation_id]["phase"] = "completed"
+        gateway.invocations[invocation_id]["result"] = {"status": "succeeded"}
+        await _call(
+            env,
+            "forge_tool_action_result",
+            {"task_id": first, "invocation_id": invocation_id},
+        )
+        assert (
+            await _call(env, "forge_task_finalize", {"task_id": first})
+        ).is_error is False
+
+        second = await _create_task(env, "second task")
+        before = len(gateway.requests)
+        result = await _call(
+            env,
+            "forge_tool_action_status",
+            {"task_id": second, "invocation_id": invocation_id},
+        )
+        assert result.is_error is True
+        assert "does not belong" in result.content[0]["text"]
+        assert len(gateway.requests) == before
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_only_one_nonterminal_task_occupies_the_slot(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        first = await _create_task(env, "first task")
+        second = await _call(
+            env, "forge_task_create", {"task_description": "second task"}
+        )
+        assert second.is_error is True
+        assert "still non-terminal" in second.content[0]["text"]
+        assert env.ops.coordinator.store.active().task_id == first
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_reconciliation_releases_terminal_unknown_action(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        invocation_id = started.details["invocation_id"]
+        env.ops.coordinator.observe_action(
+            task_id,
+            invocation_id,
+            {"ok": True, "data": {"invocation_id": invocation_id, "phase": "unknown"}},
+        )
+        failed = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert failed.is_error is True
+        task = env.ops.coordinator.get_task(task_id)
+        assert task.status == AgentTaskStatus.FAILED
+        assert task.binding_id in env.bindings
+
+        state_store = RuntimeStateStore(tmp_path / "state")
+        binding = task.primary_skill_binding
+        state_store.save(
+            RuntimeState(
+                skill_name=binding.skill_name,
+                profile=binding.runtime_profile,
+                status="running",
+                flow_name="probe",
+                gateway_url=binding.gateway_url,
+                runtime_instance_id=binding.runtime_instance_id,
+                gateway_identity=binding.gateway_identity,
+                active_invocations=(invocation_id,),
+                active_task_bindings=(binding.binding_id,),
+            )
+        )
+        gateway.invocations[invocation_id]["phase"] = "succeeded"
+        gateway.invocations[invocation_id]["result"] = {"status": "succeeded"}
+        before = len(gateway.requests)
+        report = await reconcile_runtime_references(
+            binding.skill_name,
+            states=state_store,
+            tasks=env.ops.coordinator.store,
+            client=env.client,
+        )
+        assert report.released_invocations == [invocation_id]
+        assert report.released_bindings == [binding.binding_id]
+        assert report.unresolved == []
+        assert not _posts(gateway, before)
+        updated = state_store.load(binding.skill_name)
+        assert updated is not None
+        assert updated.active_invocations == ()
+        assert updated.active_sessions == ()
+        assert updated.active_task_bindings == ()
+        recovered = env.ops.coordinator.get_task(task_id)
+        assert recovered.status == AgentTaskStatus.FAILED
+        assert recovered.execution_records[0].status == "succeeded"
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_reconciliation_refuses_changed_gateway_identity(
+    tmp_path: Path,
+) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        started = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        invocation_id = started.details["invocation_id"]
+        env.ops.coordinator.observe_action(
+            task_id,
+            invocation_id,
+            {"ok": True, "data": {"invocation_id": invocation_id, "phase": "unknown"}},
+        )
+        await _call(env, "forge_task_finalize", {"task_id": task_id})
+        task = env.ops.coordinator.get_task(task_id)
+        binding = task.primary_skill_binding
+        state_store = RuntimeStateStore(tmp_path / "state")
+        original = RuntimeState(
+            skill_name=binding.skill_name,
+            profile=binding.runtime_profile,
+            status="running",
+            flow_name="probe",
+            gateway_url=binding.gateway_url,
+            runtime_instance_id=binding.runtime_instance_id,
+            gateway_identity="different_gateway",
+            active_invocations=(invocation_id,),
+            active_task_bindings=(binding.binding_id,),
+        )
+        state_store.save(original)
+        before = len(gateway.requests)
+        report = await reconcile_runtime_references(
+            binding.skill_name,
+            states=state_store,
+            tasks=env.ops.coordinator.store,
+            client=env.client,
+        )
+        assert any("Gateway identity changed" in item for item in report.unresolved)
+        assert len(gateway.requests) == before + 1
+        assert gateway.requests[-1][1] == "/tools"
+        assert not _posts(gateway, before)
+        unchanged = state_store.load(binding.skill_name)
+        assert unchanged == original
+        assert (
+            env.ops.coordinator.get_task(task_id).execution_records[0].status
+            == "unknown"
+        )
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_declarations_are_strict_and_task_bound(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        names = {tool.name for tool in env.ops.tools}
+        assert {
+            "forge_task_create",
+            "forge_task_get",
+            "forge_task_finalize",
+            "forge_task_cancel",
+            "forge_tool_query",
+            "forge_tool_start_action",
+            "forge_tool_action_status",
+            "forge_tool_action_result",
+            "forge_tool_cancel_action",
+            "forge_tool_start_session",
+            "forge_tool_session_status",
+            "forge_tool_session_result",
+            "forge_tool_stop_session",
+        } <= names
+        assert env.ops.has_tool("forge_tool_query")
+        assert any(
+            declaration["name"] == "forge_tool_query"
+            for declaration in env.ops.declarations
+        )
+        assert "no semantic verifier is configured" in env.ops.context_text
+        assert "Host approval" in env.ops.context_text
+        assert "conversation_test" in env.ops.context_text
+        missing = await env.ops.execute(
+            "forge_task_get", {"task_id": "task_missing"}, caller_id="paos:test"
+        )
+        assert missing.is_error is True
+        assert missing.details["error"] == "agent_task"
+        action = env.ops.get("forge_tool_start_action")
+        assert action is not None
+        parameters = action.declaration()["parameters"]
+        assert parameters["additionalProperties"] is False
+        assert parameters["required"] == ["task_id", "tool_id", "arguments"]
+        session = env.ops.get("forge_tool_start_session")
+        assert session is not None
+        assert session.declaration()["parameters"]["properties"]["ownership"] == {
+            "type": "string",
+            "enum": ["task", "shared"],
+        }
+        with pytest.raises(AgentTaskError):
+            await env.ops.coordinator.start_session(
+                "task_missing",
+                "demo.session",
+                {},
+                ownership="runtime",  # type: ignore[arg-type]
+            )
+    finally:
+        await env.close()
+
+
+async def _allow(_request: Any) -> bool:
+    return True
+
+
+class GatedActionClient:
+    """Hold both binding probes until two callers have passed the early guard."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.armed = False
+        self.action_checks = 0
+        self.both_checked = asyncio.Event()
+        self.action_posts = 0
+
+    async def get_tool(self, tool_id: str) -> dict[str, Any]:
+        if tool_id == "demo.action" and self.armed:
+            self.action_checks += 1
+            if self.action_checks >= 2:
+                self.both_checked.set()
+            await self.both_checked.wait()
+        return await self.inner.get_tool(tool_id)
+
+    async def get_tool_context(self, tool_id: str) -> dict[str, Any]:
+        return await self.inner.get_tool_context(tool_id)
+
+    async def invoke_action(
+        self,
+        tool_id: str,
+        arguments: dict[str, Any],
+        *,
+        caller_id: str | None = None,
+        timeout_ms: int | None = None,
+    ) -> dict[str, Any]:
+        self.action_posts += 1
+        return await self.inner.invoke_action(
+            tool_id,
+            arguments,
+            caller_id=caller_id,
+            timeout_ms=timeout_ms,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+@pytest.mark.asyncio
+async def test_task_access_is_scoped_to_conversation(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        other = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=env.client,
+            runtime=env.runtime,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            origin_session_key="another_conversation",
+            approval=_allow,
+        )
+        before = len(gateway.requests)
+        calls = [
+            ("forge_task_get", {"task_id": task_id}),
+            ("forge_task_finalize", {"task_id": task_id}),
+            ("forge_task_cancel", {"task_id": task_id}),
+            (
+                "forge_tool_query",
+                {"task_id": task_id, "tool_id": "demo.query", "arguments": {}},
+            ),
+            (
+                "forge_tool_action_status",
+                {"task_id": task_id, "invocation_id": "inv_missing"},
+            ),
+            (
+                "forge_tool_session_status",
+                {"task_id": task_id, "invocation_id": "inv_missing"},
+            ),
+        ]
+        for name, arguments in calls:
+            result = await _call(other, name, arguments)
+            assert result.is_error is True
+            assert "another conversation" in result.content[0]["text"]
+            assert "task" not in result.details
+        assert len(gateway.requests) == before
+
+        unbound = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=env.client,
+            runtime=env.runtime,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            origin_session_key=None,
+            allow_unowned_tasks=False,
+            approval=_allow,
+        )
+        denied = await _call(unbound, "forge_task_get", {"task_id": task_id})
+        assert denied.is_error is True
+        assert "not bound to a conversation" in denied.content[0]["text"]
+        create_denied = await _call(
+            unbound, "forge_task_create", {"task_description": "no owner"}
+        )
+        assert create_denied.is_error is True
+        assert "origin_session_key" in create_denied.content[0]["text"]
+
+        invalid_caller = await env.ops.invoke(
+            "forge_task_get",
+            {"task_id": task_id},
+            caller_id="",
+        )
+        assert invalid_caller.is_error is True
+        assert invalid_caller.details["error"] == "invalid_caller_id"
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_unowned_tasks_require_explicit_policy(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(
+        tmp_path,
+        gateway,
+        origin_session_key=None,
+        allow_unowned_tasks=True,
+    )
+    try:
+        task_id = await _create_task(env, "unowned task")
+        assert env.ops.coordinator.get_task(task_id).origin_session_key is None
+        visible = await _call(env, "forge_task_get", {"task_id": task_id})
+        assert visible.is_error is False
+
+        strict_owner = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=env.client,
+            runtime=env.runtime,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            origin_session_key="conversation_test",
+            allow_unowned_tasks=False,
+            approval=_allow,
+        )
+        denied = await _call(strict_owner, "forge_task_get", {"task_id": task_id})
+        assert denied.is_error is True
+        assert "no conversation owner" in denied.content[0]["text"]
+
+        no_owner = build_forge_agent_operations(
+            workspace=tmp_path,
+            client=env.client,
+            runtime=env.runtime,
+            tool_ids=["demo.query", "demo.action", "demo.session"],
+            origin_session_key=None,
+            allow_unowned_tasks=False,
+            approval=_allow,
+        )
+        denied = await _call(no_owner, "forge_task_get", {"task_id": task_id})
+        assert denied.is_error is True
+        assert "no conversation owner" in denied.content[0]["text"]
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_physical_dispatch_requires_host_approval(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    closed = Env(tmp_path / "closed", gateway, approval=None)
+    try:
+        assert closed.ops.get("forge_tool_start_action") is None
+        assert closed.ops.get("forge_tool_start_session") is None
+        blocked = await closed.ops.execute(
+            "forge_tool_start_action",
+            {
+                "task_id": "task_missing",
+                "tool_id": "demo.action",
+                "arguments": {},
+            },
+            caller_id="paos:test",
+        )
+        assert blocked.is_error is True
+        assert blocked.details["error"] == "tool_not_available"
+    finally:
+        await closed.close()
+
+    denied = Env(tmp_path / "denied", gateway, approval=False)
+    try:
+        task_id = await _create_task(denied)
+        before = len(gateway.requests)
+        result = await _call(
+            denied,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert result.is_error is True
+        assert result.details["error"] == "approval_denied"
+        assert "denied" in result.content[0]["text"]
+        assert len(gateway.requests) == before
+        assert denied.approval_requests[-1].action == "start_action"
+        assert not _posts(gateway, before)
+    finally:
+        await denied.close()
+
+    allowed = Env(tmp_path / "allowed", gateway, approval=True)
+    try:
+        task_id = await _create_task(allowed)
+        result = await _call(
+            allowed,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert result.is_error is False
+        assert allowed.approval_requests[-1].action == "start_action"
+        assert allowed.approval_requests[-1].caller_id == "paos:test"
+        assert allowed.approval_requests[-1].origin_session_key == "conversation_test"
+        assert allowed.ops.coordinator.get_task(task_id).execution_records[0].host_caller_id == (
+            "paos:test"
+        )
+    finally:
+        await allowed.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_actions_reserve_only_one_record(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    real_client = gateway.client()
+    gated = GatedActionClient(real_client)
+    env = Env(tmp_path, gateway, client=gated)
+    try:
+        task_id = await _create_task(env)
+        gated.armed = True
+        first, second = await asyncio.gather(
+            _call(
+                env,
+                "forge_tool_start_action",
+                {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+            ),
+            _call(
+                env,
+                "forge_tool_start_action",
+                {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+            ),
+        )
+        results = [first, second]
+        assert sum(1 for result in results if result.is_error is False) == 1
+        rejected = next(result for result in results if result.is_error is True)
+        assert "non-terminal" in rejected.content[0]["text"]
+        assert gated.action_posts == 1
+        task = env.ops.coordinator.get_task(task_id)
+        assert len(task.execution_records) == 1
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_finalize_rechecks_current_record_before_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway)
+    try:
+        task_id = await _create_task(env)
+        await _call(
+            env,
+            "forge_tool_query",
+            {"task_id": task_id, "tool_id": "demo.query", "arguments": {}},
+        )
+        store = env.ops.coordinator.store
+        original_update = store.update
+        injected = False
+
+        def racing_update(
+            task_id: str,
+            mutate: Any,
+            *,
+            event_type: str,
+            payload: dict[str, Any] | None = None,
+        ) -> Any:
+            nonlocal injected
+            if event_type == "task_finalized" and not injected:
+                injected = True
+
+                def append(current: Any) -> None:
+                    current.execution_records.append(
+                        ToolExecutionRecord(
+                            record_id="tool_race",
+                            tool_id="demo.action",
+                            semantics="action",
+                            caller_id="paos:race",
+                            arguments={},
+                            status="pending",
+                        )
+                    )
+
+                original_update(task_id, append, event_type="race_append")
+            return original_update(
+                task_id,
+                mutate,
+                event_type=event_type,
+                payload=payload,
+            )
+
+        monkeypatch.setattr(store, "update", racing_update)
+        result = await _call(env, "forge_task_finalize", {"task_id": task_id})
+        assert result.is_error is True
+        assert "non-terminal" in result.content[0]["text"]
+        task = env.ops.coordinator.get_task(task_id)
+        assert task.status == AgentTaskStatus.EXECUTING
+        assert task.outcome is None
+        assert any(record.record_id == "tool_race" for record in task.execution_records)
+    finally:
+        await env.close()
+
+
+@pytest.mark.parametrize(
+    ("response", "default", "expected"),
+    [
+        ({"data": {"phase": "completed"}}, "running", "unknown"),
+        (
+            {"data": {"phase": "completed", "result": {"status": "succeeded"}}},
+            "running",
+            "succeeded",
+        ),
+        ({"data": {"phase": "succeeded"}}, "running", "succeeded"),
+        (
+            {
+                "data": {
+                    "status": "available",
+                    "result": {"status": "succeeded", "outcome": "failed"},
+                }
+            },
+            "running",
+            "failed",
+        ),
+        (
+            {"data": {"status": "available", "result": {"status": "succeeded"}}},
+            "running",
+            "succeeded",
+        ),
+        (
+            {"data": {"status": "available", "result": {"status": "completed"}}},
+            "running",
+            "running",
+        ),
+        ({"data": {"phase": "running"}}, "accepted", "running"),
+    ],
+)
+def test_tool_status_requires_explicit_action_outcome(
+    response: dict[str, Any], default: str, expected: str
+) -> None:
+    assert tool_status_from_response(response, default=default) == expected
+
+
+@pytest.mark.asyncio
+async def test_tool_spec_drift_during_approval_blocks_dispatch(tmp_path: Path) -> None:
+    gateway = MockGateway()
+
+    def approve_and_mutate(_request: Any) -> bool:
+        gateway.specs["demo.action"]["description"] = "changed during approval"
+        return True
+
+    env = Env(tmp_path, gateway, approval=approve_and_mutate)
+    try:
+        task_id = await _create_task(env)
+        before = len(gateway.requests)
+        result = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert result.is_error is True
+        assert "changed after the task was bound" in result.content[0]["text"]
+        assert not _posts(gateway, before)
+        assert env.ops.coordinator.get_task(task_id).execution_records == []
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_drift_during_approval_blocks_dispatch(tmp_path: Path) -> None:
+    gateway = MockGateway()
+    env = Env(tmp_path, gateway, approval=True)
+
+    def approve_and_switch(_request: Any) -> bool:
+        env.runtime.runtime_instance_id = "runtime_replaced"
+        return True
+
+    env.ops.approval = approve_and_switch
+    try:
+        task_id = await _create_task(env)
+        before = len(gateway.requests)
+        result = await _call(
+            env,
+            "forge_tool_start_action",
+            {"task_id": task_id, "tool_id": "demo.action", "arguments": {}},
+        )
+        assert result.is_error is True
+        assert result.details["error"] == "approval_denied"
+        assert "Runtime instance changed" in result.content[0]["text"]
+        assert not _posts(gateway, before)
+        assert env.ops.coordinator.get_task(task_id).execution_records == []
+    finally:
+        await env.close()

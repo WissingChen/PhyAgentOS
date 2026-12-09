@@ -62,6 +62,12 @@ On Windows PowerShell, replace the activation command with `.venv\Scripts\Activa
 
 The wheel includes the Agent worker. `paos agent` runs it with Node.js; see the [Core build instructions](PhyAgentOS/agent_core/README.md) for source installs.
 
+### Configure the Agent model
+
+Run `paos setup`, or run `paos agent` interactively when no model credentials are available. The setup asks for an OpenAI-compatible provider (DeepSeek, OpenAI, OpenRouter, or a custom endpoint), then the model and API key. API keys are stored in `~/.PhyAgentOS/agent/auth.json` with mode `0600`; you can also select the `env` method and keep the key in an environment variable.
+
+`paos agent -m` never prompts. It exits with an error when credentials are missing, so scripts should run `paos setup` first or set the provider's environment variable.
+
 In `~/.PhyAgentOS/config.json`, point `resourceRegistry.url` at a Registry that serves your Skills, or set
 `PAOS_RESOURCE_REGISTRY_URL` for one shell:
 
